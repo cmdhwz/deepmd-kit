@@ -478,6 +478,27 @@ class DeepPotBackend : public DeepBaseModelBackend {
   virtual bool has_long_range() const;
 };
 
+// Optional extension, separate from the legacy backend plugin vtable.
+class DeepPotCapabilities {
+ public:
+  virtual ~DeepPotCapabilities() = default;
+  virtual bool supports_canonical_graph_gpu_batch() const = 0;
+  virtual bool supports_atomic_virial() const = 0;
+  virtual std::vector<int> get_pair_exclude_table() const = 0;
+};
+
+// Optional extension: separate interface preserves the legacy plugin vtable.
+class DeepPotBatchExecution {
+ public:
+  virtual ~DeepPotBatchExecution() = default;
+  virtual bool supports_canonical_graph_gpu_batch_v2() const = 0;
+  virtual void compute_canonical_graph_gpu_batch_v2(
+      double*, double*, double*, double*, const std::int64_t*, const void*,
+      DP_CanonicalIndexWidth, const float*, const std::int64_t*,
+      const std::int64_t*, const std::int64_t*, const std::int64_t*,
+      const std::int64_t*, int, int, std::int64_t, void*) = 0;
+};
+
 /**
  * @brief Deep Potential to automatically switch backends.
  **/
@@ -919,7 +940,8 @@ class DeepPot : public DeepBaseModel {
                          const InputNlist* comm_nlist = nullptr);
 
   /**
-   * @brief Whether the loaded artifact supports device-edge inference.
+   * @brief Whether the loaded artifact supports CUDA device-edge inference.
+   * CPU-exported artifacts do not accept GPU input pointers.
    */
   bool supports_device_edge_inference() const;
 
@@ -1148,6 +1170,42 @@ class DeepPot : public DeepBaseModel {
       const int nframes,
       const int nall_nodes,
       const std::int64_t edge_storage);
+
+  /// Whether this model and device support compact GPU graph batching.
+  bool supports_canonical_graph_gpu_batch() const;
+  /// Whether the native-index batch extension is available.
+  bool supports_canonical_graph_gpu_batch_v2() const;
+  /**
+   * Evaluate concatenated independent frames on the GPU. No edge may cross a
+   * frame boundary. Atom energy is [N] (ghost rows are zero), force [N,3],
+   * frame virial [P,9], and atomic virial [N,9], all double and row-major;
+   * either virial output may be null. Types and destination CSR are int64
+   * [N] and [N+1], source indices are [S] with the specified width, and
+   * edge vectors are float32 [S,3]. Source rows [N+1] and source order [S]
+   * are int64; both may be null only when the model does not require source
+   * CSR and atomic virial is omitted. CSR ends at the physical edge count;
+   * remaining entries up to S are valid guard storage.
+   *
+   * n_node and n_local are device int64 [P]. Passing the same pointer
+   * declares all frames fully local; multi-block models require that form.
+   * A non-null stream is a caller CUDA stream and returns asynchronously;
+   * null uses and synchronizes the current stream. Caller buffers must stay
+   * alive and unchanged until work on the stream completes.
+   */
+  void compute_canonical_graph_gpu_batch_v2(
+      double* atom_energy, double* force, double* virial, double* atom_virial,
+      const std::int64_t* type, const void* source, DP_CanonicalIndexWidth index_width,
+      const float* edge_vec, const std::int64_t* destination_rows,
+      const std::int64_t* source_rows, const std::int64_t* source_order,
+      const std::int64_t* n_node, const std::int64_t* n_local,
+      int nframes, int nall_nodes, std::int64_t edge_storage, void* stream);
+  /// Whether canonical inference has accessible pair-exclusion metadata.
+  bool has_canonical_graph_exclusion_metadata() const;
+  /// Legacy backends are assumed to support atomic virial output.
+  bool supports_atomic_virial() const;
+  /// Empty means no exclusions. Otherwise this is a (ntypes+1)^2 keep table,
+  /// indexed i*(ntypes+1)+j: 1 keeps a pair and 0 excludes it.
+  std::vector<int> get_pair_exclude_table() const;
 
   int dim_chg_spin() const;
 

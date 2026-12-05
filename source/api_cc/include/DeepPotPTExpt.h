@@ -28,6 +28,7 @@ namespace deepmd::ptexpt {
 class TempFile;
 class ChargeStateFold;
 class CanonicalExecution;
+class GraphReplay;
 class PinnedCell;
 struct HaloTensors;
 }  // namespace deepmd::ptexpt
@@ -41,7 +42,7 @@ namespace deepmd {
  * @brief PyTorch Exportable (AOTInductor .pt2) implementation for Deep
  *Potential.
  **/
-class DeepPotPTExpt : public DeepPotBackend {
+class DeepPotPTExpt : public DeepPotBackend, public DeepPotCapabilities, public DeepPotBatchExecution {
  public:
   /**
    * @brief DP constructor without initialization.
@@ -428,6 +429,12 @@ class DeepPotPTExpt : public DeepPotBackend {
       const int nframes,
       const int nall_nodes,
       const std::int64_t edge_storage) override;
+  bool supports_canonical_graph_gpu_batch_v2() const override;
+  void compute_canonical_graph_gpu_batch_v2(
+      double*, double*, double*, double*, const std::int64_t*, const void*,
+      DP_CanonicalIndexWidth, const float*, const std::int64_t*,
+      const std::int64_t*, const std::int64_t*, const std::int64_t*,
+      const std::int64_t*, int, int, std::int64_t, void*) override;
   /**
    * @brief FP32 edge-vector overload for compressed graph artifacts.
    *
@@ -448,7 +455,7 @@ class DeepPotPTExpt : public DeepPotBackend {
                          const int nall_nodes,
                          const InputNlist* comm_nlist) override;
   /**
-   * @brief Whether the loaded artifact accepts the device-edge API.
+   * @brief Whether the loaded artifact accepts CUDA device-edge inputs.
    */
   bool supports_device_edge_inference() const override;
   /**
@@ -459,6 +466,9 @@ class DeepPotPTExpt : public DeepPotBackend {
   bool canonical_graph_requires_source_csr() const override;
   bool canonical_graph_requires_halo() const override;
   bool has_long_range() const override;
+  bool supports_canonical_graph_gpu_batch() const override;
+  bool supports_atomic_virial() const override;
+  std::vector<int> get_pair_exclude_table() const override;
 
  private:
   template <typename EDGE_TYPE>
@@ -584,6 +594,7 @@ class DeepPotPTExpt : public DeepPotBackend {
   // declared after the loader, the cell and the condition so that the graph
   // is released before the constants, the cell and the condition it reads.
   std::unique_ptr<deepmd::ptexpt::CanonicalExecution> canonical_execution_;
+  std::unique_ptr<deepmd::ptexpt::GraphReplay> batch_graph_;
   // Serializes the runs of the model, which runs on a single-threaded runner,
   // the device-resident entry points, whose replay of canonical evaluations
   // keeps its graph across calls, and the replacement of the constants. The

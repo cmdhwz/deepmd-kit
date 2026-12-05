@@ -897,6 +897,48 @@ void DeepPot::compute_canonical_graph_gpu_batch(
       d_n_local, nframes, nall_nodes, edge_storage);
 }
 
+bool DeepPot::supports_canonical_graph_gpu_batch() const {
+  const auto* caps = dynamic_cast<const DeepPotCapabilities*>(dp.get());
+  return caps && caps->supports_canonical_graph_gpu_batch();
+}
+
+bool DeepPot::supports_canonical_graph_gpu_batch_v2() const {
+  const auto* extension = dynamic_cast<const DeepPotBatchExecution*>(dp.get());
+  return extension && extension->supports_canonical_graph_gpu_batch_v2();
+}
+
+void DeepPot::compute_canonical_graph_gpu_batch_v2(
+    double* energy, double* force, double* virial, double* atom_virial,
+    const std::int64_t* type, const void* source, DP_CanonicalIndexWidth width,
+    const float* edge_vec, const std::int64_t* destination_rows,
+    const std::int64_t* source_rows, const std::int64_t* source_order,
+    const std::int64_t* n_node, const std::int64_t* n_local,
+    int nframes, int nodes, std::int64_t storage, void* stream) {
+  auto* extension = dynamic_cast<DeepPotBatchExecution*>(dp.get());
+  if (!extension || !extension->supports_canonical_graph_gpu_batch_v2()) {
+    throw deepmd::deepmd_exception("Native canonical batch execution is unavailable.");
+  }
+  extension->compute_canonical_graph_gpu_batch_v2(
+      energy, force, virial, atom_virial, type, source, width, edge_vec,
+      destination_rows, source_rows, source_order, n_node, n_local,
+      nframes, nodes, storage, stream);
+}
+
+bool DeepPot::has_canonical_graph_exclusion_metadata() const {
+  return dynamic_cast<const DeepPotCapabilities*>(dp.get()) &&
+         dp->uses_canonical_graph_inference();
+}
+
+bool DeepPot::supports_atomic_virial() const {
+  const auto* caps = dynamic_cast<const DeepPotCapabilities*>(dp.get());
+  return !caps || caps->supports_atomic_virial();
+}
+
+std::vector<int> DeepPot::get_pair_exclude_table() const {
+  const auto* caps = dynamic_cast<const DeepPotCapabilities*>(dp.get());
+  return caps ? caps->get_pair_exclude_table() : std::vector<int>{};
+}
+
 bool DeepPot::uses_fp32_edge_vectors() const {
   return dp->uses_fp32_edge_vectors();
 }

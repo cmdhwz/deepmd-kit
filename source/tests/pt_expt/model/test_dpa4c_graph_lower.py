@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 
 import re
+import copy
+import json
+import os
+import zipfile
 from types import (
     SimpleNamespace,
 )
@@ -72,6 +76,90 @@ def _compressed_config(channels: int = 8) -> dict:
     # only reachable without it.
     fitting["resnet_dt"] = False
     return config
+
+
+@pytest.mark.parametrize("kind", ["dpa4c_multiblock", "dpa4_multiblock", "production"])
+def test_cpu_full_local_batch_matches_separate_frames(kind: str) -> None:
+    """A model's frame segmentation must preserve energy, forces and virials."""
+    if kind == "production":
+        path = os.environ.get("DEEPMD_BATCH_REFERENCE_MODEL")
+        if not path:
+            pytest.skip("set DEEPMD_BATCH_REFERENCE_MODEL to the production .pt2")
+        from deepmd.pt_expt.model.model import BaseModel
+        from deepmd.pt_expt.utils.serialization import _json_to_numpy
+
+        with zipfile.ZipFile(path) as archive:
+            entry = next(
+                name
+                for name in archive.namelist()
+                if name.endswith("/extra/model.json")
+            )
+            model_data = _json_to_numpy(json.loads(archive.read(entry)))["model"]
+        model = BaseModel.deserialize(model_data).cpu().eval()
+    else:
+        config = copy.deepcopy(_config())
+        config["descriptor"]["n_blocks"] = 2
+        if kind == "dpa4_multiblock":
+            config["descriptor"] = {
+                "type": "dpa4",
+                "rcut": 3.0,
+                "sel": 40,
+                "channels": 16,
+                "n_radial": 8,
+                "l_schedule": [1, 2],
+                "mixing_layers": [2, 2],
+                "focus_dim": 16,
+                "precision": "float32",
+                "random_gamma": False,
+                "seed": 3,
+            }
+            config["fitting_net"] = {
+                "type": "dpa4_ener",
+                "neuron": [16],
+                "precision": "float32",
+                "seed": 3,
+            }
+        model = get_model(config).cpu().eval()
+        with torch.no_grad():
+            torch.manual_seed(31)
+            for parameter in model.parameters():
+                if parameter.numel() and not bool((parameter != 0).any()):
+                    parameter.copy_(0.1 * torch.randn_like(parameter))
+    ntypes = len(model.get_type_map())
+    coord = torch.tensor(
+        [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.2, 0.1],
+            [0.1, 1.1, 0.2],
+            [0.8, 0.9, 0.3],
+            [0.2, 0.1, 1.0],
+            [1.1, 0.3, 0.9],
+            [0.3, 1.2, 1.0],
+        ],
+        dtype=torch.float64,
+    )
+    atype = torch.arange(len(coord), dtype=torch.long) % ntypes
+    for counts in ((3, 4), (4, 3)):
+        batch = model.forward_ragged(
+            coord, atype, torch.tensor(counts), do_atomic_virial=True
+        )
+        start = 0
+        for frame, count in enumerate(counts):
+            one = model.forward_ragged(
+                coord[start : start + count],
+                atype[start : start + count],
+                torch.tensor([count]),
+                do_atomic_virial=True,
+            )
+            for key in ("energy", "virial"):
+                torch.testing.assert_close(
+                    batch[key][frame : frame + 1], one[key], rtol=2e-4, atol=2e-5
+                )
+            for key in ("atom_energy", "force", "atom_virial"):
+                torch.testing.assert_close(
+                    batch[key][start : start + count], one[key], rtol=2e-4, atol=2e-5
+                )
+            start += count
 
 
 def test_multiblock_communication_is_specific_to_the_lower() -> None:

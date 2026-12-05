@@ -85,6 +85,88 @@ _CONFIG = {
 _SIDE = 7.0
 
 
+def test_cpu_canonical_full_local_batch_matches_frames(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exercise the ordinary DPA4 canonical wrapper on a real CPU model."""
+    config = copy.deepcopy(_CONFIG)
+    config["descriptor"].pop("add_chg_spin_ebd")
+    config["descriptor"].pop("default_chg_spin")
+    model = get_model(config).cpu().eval()
+    with torch.no_grad():
+        torch.manual_seed(11)
+        for parameter in model.parameters():
+            if parameter.numel() and not bool((parameter != 0).any()):
+                parameter.copy_(0.1 * torch.randn_like(parameter))
+    # Deployment eligibility requires CUDA; exercise the ordinary graph
+    # evaluator itself on CPU without changing its production gate.
+    monkeypatch.setattr(
+        "deepmd.pt_expt.model.graph_lower.canonical_lower_evaluator", lambda _: "graph"
+    )
+    points = torch.tensor(
+        [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.1, 0.2],
+            [0.1, 1.0, 0.3],
+            [0.0, 0.0, 0.0],
+            [1.2, 0.1, 0.1],
+            [0.2, 1.1, 0.1],
+            [0.9, 0.8, 0.4],
+        ],
+        dtype=torch.float64,
+    )
+    atype = torch.arange(7) % 3
+
+    def run(counts: tuple[int, ...], xyz: torch.Tensor, types: torch.Tensor):
+        edges, vectors, base = [], [], 0
+        for count in counts:
+            for dst in range(count):
+                for src in range(count):
+                    if src != dst:
+                        edges.append((base + src, base + dst))
+                        vectors.append(xyz[base + src] - xyz[base + dst])
+            base += count
+        graph = NeighborGraph(
+            n_node=torch.tensor(counts),
+            n_local=torch.tensor(counts),
+            edge_index=torch.tensor(edges, dtype=torch.int64).T.contiguous(),
+            edge_vec=torch.stack(vectors).float(),
+            edge_mask=torch.ones(len(edges), dtype=torch.bool),
+        )
+        graph = _with_guards(
+            canonical_graph_from_neighbor_graph(
+                attach_edge_csr(graph, len(xyz), canonicalize=True)
+            ),
+            3,
+        )
+        return model.forward_lower_canonical_graph(
+            types,
+            graph.n_node,
+            graph.n_local,
+            graph.source,
+            graph.edge_vec,
+            graph.destination_row_ptr,
+            graph.source_row_ptr,
+            graph.source_order,
+            do_atomic_virial=True,
+        )
+
+    for counts in ((3, 4), (4, 3)):
+        batch = run(counts, points, atype)
+        offset = 0
+        for frame, count in enumerate(counts):
+            single = run(
+                (count,),
+                points[offset : offset + count],
+                atype[offset : offset + count],
+            )
+            for key in ("energy", "virial"):
+                _assert_close(batch[key][frame : frame + 1], single[key])
+            for key in ("atom_energy", "force", "atom_virial"):
+                _assert_close(batch[key][offset : offset + count], single[key])
+            offset += count
+
+
 def _model(variant: str) -> torch.nn.Module:
     """The configuration of a variant with every zero parameter redrawn.
 

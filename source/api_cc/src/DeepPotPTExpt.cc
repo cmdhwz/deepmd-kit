@@ -290,6 +290,10 @@ void DeepPotPTExpt::init(const std::string& model,
   if (metadata.obj_val.count("lower_input_kind")) {
     const std::string lower_input_kind =
         metadata["lower_input_kind"].as_string();
+    if (lower_input_kind == "dpa4c_canonical") {
+      throw deepmd::deepmd_exception(
+          "This archive uses the obsolete dpa4c_canonical ABI; re-export the model with the current deepmd-kit canonical exporter.");
+    }
     lower_input_is_edge_ = lower_input_kind == "edge_vec";
     lower_input_is_graph_ = lower_input_kind == "graph";
     lower_input_is_canonical_ = lower_input_kind == ptexpt::kCanonicalLowerKind;
@@ -550,6 +554,9 @@ void DeepPotPTExpt::set_charge_spin(const std::vector<double>& charge_spin) {
       }
       if (canonical_execution_) {
         canonical_execution_->invalidate();
+      }
+      if (batch_graph_) {
+        batch_graph_->invalidate();
       }
       charge_state_fold_->apply(charge_spin,
                                 gpu_enabled
@@ -1941,8 +1948,12 @@ void DeepPotPTExpt::compute(ENERGYVTYPE& ener,
     if (graph_edge_fp32_) {
       graph_tensors.edge_vec = graph_tensors.edge_vec.to(torch::kFloat32);
     }
-    const at::Tensor node_coord =
-        coord_Tensor.slice(1, 0, nloc).reshape({nloc, 3});
+    at::Tensor node_coord = coord_Tensor.slice(1, 0, nloc).reshape({nloc, 3});
+    if (long_range_ && box.empty()) {
+      // The synthetic neighbor-list cell shifts coord_d; long-range cluster
+      // evaluation must instead receive the caller's original coordinates.
+      node_coord = torch::tensor(coord, options).reshape({nloc, 3}).to(device);
+    }
     if (lower_input_is_canonical_) {
       const auto compact = compactCanonicalGraph(graph_tensors);
       flat_outputs = run_model_canonical_graph(
@@ -3130,20 +3141,11 @@ void DeepPotPTExpt::compute_canonical_graph_gpu_batch_impl(
     const int nframes,
     const int nall_nodes,
     const std::int64_t edge_storage) {
-  if (!lower_input_is_canonical_) {
+  if (!supports_canonical_graph_gpu_batch()) {
     throw deepmd::deepmd_exception(
-        "compute_canonical_graph_gpu_batch requires a compact canonical "
-        "artifact.");
-  }
-  if (long_range_ || canonical_graph_requires_halo() || dchgspin > 0 ||
-      dfparam > 0 || daparam > 0) {
-    throw deepmd::deepmd_exception(
-        "compute_canonical_graph_gpu_batch does not support long-range, "
-        "halo exchange or model conditions.");
-  }
-  if (!gpu_enabled) {
-    throw deepmd::deepmd_exception(
-        "compute_canonical_graph_gpu_batch requires a CUDA device.");
+        "compute_canonical_graph_gpu_batch requires a compact canonical CUDA "
+        "artifact with atomic virial and without long-range, halo exchange "
+        "or model conditions.");
   }
   if (nframes <= 0 || nall_nodes <= 0 || edge_storage < 2 ||
       static_cast<std::uint64_t>(edge_storage) >
@@ -3340,14 +3342,96 @@ void DeepPotPTExpt::compute_canonical_graph_gpu_batch(
       d_n_local, nframes, nall_nodes, edge_storage);
 }
 
+bool DeepPotPTExpt::supports_canonical_graph_gpu_batch_v2() const {
+  return lower_input_is_canonical_ && !long_range_ && dchgspin <= 0 &&
+         dfparam <= 0 && daparam <= 0 && gpu_enabled;
+}
+
+void DeepPotPTExpt::compute_canonical_graph_gpu_batch_v2(
+    double* energy, double* force, double* virial, double* atom_virial,
+    const std::int64_t* type, const void* source, DP_CanonicalIndexWidth width,
+    const float* vectors, const std::int64_t* destination_rows,
+    const std::int64_t* source_rows, const std::int64_t* source_order,
+    const std::int64_t* n_node, const std::int64_t* n_local,
+    int frames, int nodes, std::int64_t storage, void* stream) {
+  if (!supports_canonical_graph_gpu_batch_v2() || frames <= 0 || nodes <= 0 ||
+      storage < 2 || !energy || !force || !type || !source || !vectors ||
+      !destination_rows || !n_node || !n_local) {
+    throw deepmd::deepmd_exception("Invalid or unsupported native canonical batch graph.");
+  }
+  ptexpt::check_canonical_index(source, width, nodes);
+  if (canonical_graph_requires_halo() && n_node != n_local) {
+    throw deepmd::deepmd_exception("Multi-block canonical batches require all-local frames.");
+  }
+  const bool has_source_csr = source_rows && source_order;
+  if ((!has_source_csr && (source_rows || source_order || atom_virial || canonical_requires_source_csr_)) ||
+      (atom_virial && !do_atomic_virial)) {
+    throw deepmd::deepmd_exception("Invalid source CSR or unavailable atomic virial for canonical batch.");
+  }
+  translate_error([&] {
+    const std::lock_guard<std::recursive_mutex> evaluation(evaluation_mutex_);
+    const torch::Device device(torch::kCUDA, gpu_id);
+    const c10::DeviceGuard device_guard(device);
+    const ptexpt::CallerStreamScope stream_scope(stream, gpu_id);
+    const auto i64 = torch::TensorOptions().dtype(torch::kInt64).device(device);
+    const auto f32 = torch::TensorOptions().dtype(torch::kFloat32).device(device);
+    const auto f64 = torch::TensorOptions().dtype(torch::kFloat64).device(device);
+    const auto index = torch::TensorOptions().dtype(
+        width == DP_CANONICAL_INDEX32 ? torch::kInt32 : torch::kInt64).device(device);
+    if (!has_source_csr && !source_row_placeholder_.defined()) {
+      source_row_placeholder_ = torch::zeros({2}, i64);
+      source_order_placeholder_ = torch::zeros({2}, i64);
+    }
+    if (!batch_graph_) batch_graph_ = std::make_unique<ptexpt::GraphReplay>();
+    const auto evaluate = [&] {
+      auto types = torch::from_blob(const_cast<std::int64_t*>(type), {nodes}, i64);
+      auto sources = torch::from_blob(const_cast<void*>(source), {storage}, index);
+      auto edge_vec = torch::from_blob(const_cast<float*>(vectors), {storage, 3}, f32);
+      auto dst = torch::from_blob(const_cast<std::int64_t*>(destination_rows), {nodes + 1}, i64);
+      auto src = has_source_csr ? torch::from_blob(const_cast<std::int64_t*>(source_rows), {nodes + 1}, i64)
+                                : source_row_placeholder_;
+      auto order = has_source_csr ? torch::from_blob(const_cast<std::int64_t*>(source_order), {storage}, i64)
+                                  : source_order_placeholder_;
+      auto counts = torch::from_blob(const_cast<std::int64_t*>(n_node), {frames}, i64);
+      auto local = torch::from_blob(const_cast<std::int64_t*>(n_local), {frames}, i64);
+      std::map<std::string, torch::Tensor> output;
+      extract_outputs(output, run_model_canonical_graph(
+          types, counts, local, sources, edge_vec, dst, src, order,
+          torch::Tensor(), torch::Tensor(), nullptr, torch::Tensor(), ptexpt::empty_halo(device)));
+      std::vector<torch::Tensor> targets = {
+          torch::from_blob(energy, {nodes}, f64), torch::from_blob(force, {nodes, 3}, f64)};
+      std::vector<torch::Tensor> results = {
+          output["atom_energy"].reshape({nodes}), output["force"].reshape({nodes, 3})};
+      if (virial) {
+        targets.push_back(torch::from_blob(virial, {frames, 9}, f64));
+        results.push_back(output["virial"].reshape({frames, 9}));
+      }
+      ptexpt::copy_results(targets, results, nodes);
+      if (atom_virial) {
+        torch::from_blob(atom_virial, {nodes, 9}, f64)
+            .copy_(output["atom_virial"].reshape({nodes, 9}));
+      }
+    };
+    ptexpt::GraphReplay::Key key = {
+        ptexpt::address_key(energy), ptexpt::address_key(force), ptexpt::address_key(virial),
+        ptexpt::address_key(atom_virial), ptexpt::address_key(type), ptexpt::address_key(source),
+        ptexpt::address_key(vectors), ptexpt::address_key(destination_rows),
+        ptexpt::address_key(source_rows), ptexpt::address_key(source_order),
+        ptexpt::address_key(n_node), ptexpt::address_key(n_local), ptexpt::address_key(stream),
+        frames, nodes, storage, static_cast<std::int64_t>(width), has_source_csr};
+    batch_graph_->run(key, gpu_id, evaluate);
+    if (!stream) synchronize_current_accelerator_stream(gpu_id);
+  });
+}
+
 bool DeepPotPTExpt::uses_fp32_edge_vectors() const {
   return (lower_input_is_graph_ || lower_input_is_canonical_) &&
          graph_edge_fp32_;
 }
 
 bool DeepPotPTExpt::supports_device_edge_inference() const {
-  return lower_input_is_edge_ || lower_input_is_graph_ ||
-         lower_input_is_canonical_;
+  return gpu_enabled && (lower_input_is_edge_ || lower_input_is_graph_ ||
+                         lower_input_is_canonical_);
 }
 
 bool DeepPotPTExpt::uses_canonical_graph_inference() const {
@@ -3363,5 +3447,17 @@ bool DeepPotPTExpt::canonical_graph_requires_halo() const {
 }
 
 bool DeepPotPTExpt::has_long_range() const { return long_range_; }
+
+bool DeepPotPTExpt::supports_canonical_graph_gpu_batch() const {
+  return lower_input_is_canonical_ && do_atomic_virial && !long_range_ &&
+         !canonical_graph_requires_halo() && dchgspin <= 0 && dfparam <= 0 &&
+         daparam <= 0 && gpu_enabled;
+}
+
+bool DeepPotPTExpt::supports_atomic_virial() const { return do_atomic_virial; }
+
+std::vector<int> DeepPotPTExpt::get_pair_exclude_table() const {
+  return pair_exclude_host_;
+}
 
 #endif

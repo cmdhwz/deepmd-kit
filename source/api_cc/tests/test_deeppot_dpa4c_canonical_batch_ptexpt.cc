@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <cstdlib>
 #include <fstream>
 #include <vector>
 
@@ -132,6 +133,7 @@ TEST(TestDeepPotDpa4cCanonicalBatchPtExpt, MatchesFramesAndGhostContract) {
   deepmd::DeepPot dp;
   dp.init(kModelPath);
   ASSERT_TRUE(dp.uses_canonical_graph_inference());
+  ASSERT_TRUE(dp.supports_canonical_graph_gpu_batch_v2());
 
   const std::vector<std::vector<Frame> > scenarios = {
       {{{0, 1, 0}, {0.f, 0.f, 0.f, 1.1f, 0.2f, 0.1f, 0.2f, 1.2f, 0.3f}, 3},
@@ -154,6 +156,22 @@ TEST(TestDeepPotDpa4cCanonicalBatchPtExpt, MatchesFramesAndGhostContract) {
     auto batch_energy = torch::full({nall_nodes + 1}, sentinel, kOutputOptions);
     auto batch_force = torch::empty({nall_nodes * 3}, kOutputOptions);
     auto batch_virial = torch::empty({nall_nodes * 9}, kOutputOptions);
+    auto native_energy = torch::empty({nall_nodes}, kOutputOptions);
+    auto native_force = torch::empty({nall_nodes * 3}, kOutputOptions);
+    auto native_virial = torch::empty({nall_nodes * 9}, kOutputOptions);
+    auto frame_virial = torch::empty({static_cast<long>(frames.size()), 9}, kOutputOptions);
+    const auto native_order = batch.source_order.to(torch::kInt64);
+    for (int call = 0; call < 3; ++call) {
+      dp.compute_canonical_graph_gpu_batch_v2(
+          native_energy.data_ptr<double>(), native_force.data_ptr<double>(),
+          frame_virial.data_ptr<double>(), native_virial.data_ptr<double>(),
+          batch.atype.data_ptr<std::int64_t>(), batch.source.data_ptr(), DP_CANONICAL_INDEX32,
+          batch.edge_vec.data_ptr<float>(), batch.destination_row_ptr.data_ptr<std::int64_t>(),
+          batch.source_row_ptr.data_ptr<std::int64_t>(), native_order.data_ptr<std::int64_t>(),
+          batch.n_node.data_ptr<std::int64_t>(),
+          scenario_id == 0 ? batch.n_node.data_ptr<std::int64_t>() : batch.n_local.data_ptr<std::int64_t>(),
+          static_cast<int>(frames.size()), nall_nodes, edge_storage, nullptr);
+    }
 
     dp.compute_canonical_graph_gpu_batch(
         batch_energy.data_ptr<double>(), batch_force.data_ptr<double>(),
@@ -170,7 +188,11 @@ TEST(TestDeepPotDpa4cCanonicalBatchPtExpt, MatchesFramesAndGhostContract) {
     auto batch_energy_cpu = batch_energy.cpu();
     auto batch_force_cpu = batch_force.cpu();
     auto batch_virial_cpu = batch_virial.cpu();
+    EXPECT_TRUE(torch::allclose(native_energy.cpu(), batch_energy_cpu.slice(0, 0, nall_nodes), 1e-5, 1e-5));
+    EXPECT_TRUE(torch::allclose(native_force.cpu(), batch_force_cpu, 1e-5, 1e-5));
+    EXPECT_TRUE(torch::allclose(native_virial.cpu(), batch_virial_cpu, 1e-5, 1e-5));
     std::int64_t node_offset = 0;
+    int frame_index = 0;
     for (const Frame& frame : frames) {
       const CanonicalGraph one_graph = make_graph({frame});
       const DeviceGraph one = upload(one_graph);
@@ -178,9 +200,10 @@ TEST(TestDeepPotDpa4cCanonicalBatchPtExpt, MatchesFramesAndGhostContract) {
       const auto one_energy = torch::empty({frame.n_local}, kOutputOptions);
       const auto one_force = torch::empty({n * 3}, kOutputOptions);
       const auto one_virial = torch::empty({n * 9}, kOutputOptions);
+      const auto one_total_virial = torch::empty({9}, kOutputOptions);
       const auto one_source_order = one.source_order.to(torch::kInt64);
       dp.compute_canonical_graph_gpu(
-          one_energy.data_ptr<double>(), one_force.data_ptr<double>(), nullptr,
+          one_energy.data_ptr<double>(), one_force.data_ptr<double>(), one_total_virial.data_ptr<double>(),
           one_virial.data_ptr<double>(), one.atype.data_ptr<std::int64_t>(),
           one.source.data_ptr<std::uint32_t>(), DP_CANONICAL_INDEX32,
           one.edge_vec.data_ptr<float>(),
@@ -221,9 +244,144 @@ TEST(TestDeepPotDpa4cCanonicalBatchPtExpt, MatchesFramesAndGhostContract) {
       EXPECT_TRUE(torch::allclose(
           batch_virial_cpu.slice(0, node_offset * 9, (node_offset + n) * 9),
           one_virial.cpu(), 1e-5, 1e-5));
+      EXPECT_TRUE(torch::allclose(frame_virial[frame_index].cpu(), one_total_virial.cpu(), 1e-5, 1e-5));
       node_offset += n;
+      ++frame_index;
     }
     EXPECT_DOUBLE_EQ(batch_energy_cpu[nall_nodes].item<double>(), sentinel);
+    // The replay must read updated geometry at the original input address.
+    batch.edge_vec.mul_(0.91);
+    dp.compute_canonical_graph_gpu_batch_v2(
+        native_energy.data_ptr<double>(), native_force.data_ptr<double>(),
+        frame_virial.data_ptr<double>(), native_virial.data_ptr<double>(),
+        batch.atype.data_ptr<std::int64_t>(), batch.source.data_ptr(), DP_CANONICAL_INDEX32,
+        batch.edge_vec.data_ptr<float>(), batch.destination_row_ptr.data_ptr<std::int64_t>(),
+        batch.source_row_ptr.data_ptr<std::int64_t>(), native_order.data_ptr<std::int64_t>(),
+        batch.n_node.data_ptr<std::int64_t>(),
+        scenario_id == 0 ? batch.n_node.data_ptr<std::int64_t>() : batch.n_local.data_ptr<std::int64_t>(),
+        static_cast<int>(frames.size()), nall_nodes, edge_storage, nullptr);
+    dp.compute_canonical_graph_gpu_batch(
+        batch_energy.data_ptr<double>(), batch_force.data_ptr<double>(), batch_virial.data_ptr<double>(),
+        batch.atype.data_ptr<std::int64_t>(), batch.source.data_ptr<std::uint32_t>(),
+        batch.edge_vec.data_ptr<float>(), batch.destination_row_ptr.data_ptr<std::int64_t>(),
+        batch.source_row_ptr.data_ptr<std::int64_t>(), batch.source_order.data_ptr<std::uint32_t>(),
+        batch.n_node.data_ptr<std::int64_t>(), batch.n_local.data_ptr<std::int64_t>(),
+        static_cast<int>(frames.size()), nall_nodes, edge_storage);
+    EXPECT_TRUE(torch::allclose(native_energy.cpu(), batch_energy.cpu().slice(0, 0, nall_nodes), 1e-5, 1e-5));
+    EXPECT_TRUE(torch::allclose(native_force.cpu(), batch_force.cpu(), 1e-5, 1e-5));
+    EXPECT_TRUE(torch::allclose(native_virial.cpu(), batch_virial.cpu(), 1e-5, 1e-5));
+    if (!dp.canonical_graph_requires_source_csr()) {
+      for (int call = 0; call < 3; ++call) {
+        dp.compute_canonical_graph_gpu_batch_v2(
+            native_energy.data_ptr<double>(), native_force.data_ptr<double>(),
+            frame_virial.data_ptr<double>(), nullptr, batch.atype.data_ptr<std::int64_t>(),
+            batch.source.data_ptr(), DP_CANONICAL_INDEX32, batch.edge_vec.data_ptr<float>(),
+            batch.destination_row_ptr.data_ptr<std::int64_t>(), nullptr, nullptr,
+            batch.n_node.data_ptr<std::int64_t>(),
+            scenario_id == 0 ? batch.n_node.data_ptr<std::int64_t>() : batch.n_local.data_ptr<std::int64_t>(),
+            static_cast<int>(frames.size()), nall_nodes, edge_storage, nullptr);
+      }
+      EXPECT_TRUE(torch::allclose(native_energy.cpu(), batch_energy.cpu().slice(0, 0, nall_nodes), 1e-5, 1e-5));
+      EXPECT_TRUE(torch::allclose(native_force.cpu(), batch_force.cpu(), 1e-5, 1e-5));
+    }
+    if (scenario_id == 0) {
+      // Keep every address and extent, but redistribute nodes (3,4)->(4,3).
+      // A replay that captured the old frame map would return stale results.
+      for (int call = 0; call < 3; ++call) {
+        dp.compute_canonical_graph_gpu_batch_v2(
+            native_energy.data_ptr<double>(), native_force.data_ptr<double>(),
+            frame_virial.data_ptr<double>(), native_virial.data_ptr<double>(),
+            batch.atype.data_ptr<std::int64_t>(), batch.source.data_ptr(), DP_CANONICAL_INDEX32,
+            batch.edge_vec.data_ptr<float>(), batch.destination_row_ptr.data_ptr<std::int64_t>(),
+            batch.source_row_ptr.data_ptr<std::int64_t>(), native_order.data_ptr<std::int64_t>(),
+            batch.n_node.data_ptr<std::int64_t>(), batch.n_node.data_ptr<std::int64_t>(),
+            static_cast<int>(frames.size()), nall_nodes, edge_storage, nullptr);
+      }
+      const auto reordered = upload(make_graph({frames[1], frames[0]}));
+      batch.atype.copy_(reordered.atype);
+      batch.source.copy_(reordered.source);
+      batch.edge_vec.copy_(reordered.edge_vec);
+      batch.destination_row_ptr.copy_(reordered.destination_row_ptr);
+      batch.source_row_ptr.copy_(reordered.source_row_ptr);
+      batch.source_order.copy_(reordered.source_order);
+      native_order.copy_(reordered.source_order.to(torch::kInt64));
+      batch.n_node.copy_(reordered.n_node);
+      batch.n_local.copy_(reordered.n_local);
+      for (int call = 0; call < 3; ++call) {
+        dp.compute_canonical_graph_gpu_batch_v2(
+            native_energy.data_ptr<double>(), native_force.data_ptr<double>(),
+            frame_virial.data_ptr<double>(), native_virial.data_ptr<double>(),
+            batch.atype.data_ptr<std::int64_t>(), batch.source.data_ptr(), DP_CANONICAL_INDEX32,
+            batch.edge_vec.data_ptr<float>(), batch.destination_row_ptr.data_ptr<std::int64_t>(),
+            batch.source_row_ptr.data_ptr<std::int64_t>(), native_order.data_ptr<std::int64_t>(),
+            batch.n_node.data_ptr<std::int64_t>(), batch.n_node.data_ptr<std::int64_t>(),
+            static_cast<int>(frames.size()), nall_nodes, edge_storage, nullptr);
+      }
+      dp.compute_canonical_graph_gpu_batch(
+          batch_energy.data_ptr<double>(), batch_force.data_ptr<double>(), batch_virial.data_ptr<double>(),
+          batch.atype.data_ptr<std::int64_t>(), batch.source.data_ptr<std::uint32_t>(),
+          batch.edge_vec.data_ptr<float>(), batch.destination_row_ptr.data_ptr<std::int64_t>(),
+          batch.source_row_ptr.data_ptr<std::int64_t>(), batch.source_order.data_ptr<std::uint32_t>(),
+          batch.n_node.data_ptr<std::int64_t>(), batch.n_local.data_ptr<std::int64_t>(),
+          static_cast<int>(frames.size()), nall_nodes, edge_storage);
+      EXPECT_TRUE(torch::allclose(native_energy.cpu(), batch_energy.cpu().slice(0, 0, nall_nodes), 1e-5, 1e-5));
+      EXPECT_TRUE(torch::allclose(native_force.cpu(), batch_force.cpu(), 1e-5, 1e-5));
+      EXPECT_TRUE(torch::allclose(native_virial.cpu(), batch_virial.cpu(), 1e-5, 1e-5));
+    }
+  }
+#endif
+}
+
+TEST(TestDeepPotDpa4cCanonicalBatchPtExpt, ExplicitMultiBlockAllLocal) {
+#if !defined(BUILD_PYTORCH) || !BUILD_PT_EXPT || TORCH_VERSION_MAJOR < 2 || \
+    (TORCH_VERSION_MAJOR == 2 && TORCH_VERSION_MINOR < 3)
+  GTEST_SKIP() << "PyTorch Exportable support is not enabled";
+#else
+  const char* path = std::getenv("DEEPMD_TEST_MULTIBLOCK_MODEL");
+  if (!path || !torch::cuda::is_available()) GTEST_SKIP() << "Set DEEPMD_TEST_MULTIBLOCK_MODEL on CUDA";
+  deepmd::DeepPot dp;
+  dp.init(path);
+  ASSERT_TRUE(dp.canonical_graph_requires_halo());
+  ASSERT_TRUE(dp.supports_canonical_graph_gpu_batch_v2());
+  const std::vector<Frame> frames = {
+      {{0, 1, 0}, {0.f,0.f,0.f, 1.f,.2f,.1f, .2f,1.f,.3f}, 3},
+      {{1, 0, 1, 0}, {.1f,.1f,0.f, 1.2f,.2f,.1f, .2f,1.3f,.2f, 1.1f,1.2f,.4f}, 4}};
+  const auto host = make_graph(frames);
+  const auto graph = upload(host);
+  const auto order = graph.source_order.to(torch::kInt64);
+  const int nodes = static_cast<int>(host.atype.size());
+  auto energy = torch::empty({nodes}, kOutputOptions);
+  auto force = torch::empty({nodes, 3}, kOutputOptions);
+  auto virial = torch::empty({2, 9}, kOutputOptions);
+  auto atom_virial = torch::empty({nodes, 9}, kOutputOptions);
+  for (int call = 0; call < 3; ++call) {
+    dp.compute_canonical_graph_gpu_batch_v2(
+        energy.data_ptr<double>(), force.data_ptr<double>(), virial.data_ptr<double>(),
+        atom_virial.data_ptr<double>(), graph.atype.data_ptr<std::int64_t>(),
+        graph.source.data_ptr(), DP_CANONICAL_INDEX32, graph.edge_vec.data_ptr<float>(),
+        graph.destination_row_ptr.data_ptr<std::int64_t>(), graph.source_row_ptr.data_ptr<std::int64_t>(),
+        order.data_ptr<std::int64_t>(), graph.n_node.data_ptr<std::int64_t>(),
+        graph.n_node.data_ptr<std::int64_t>(), 2, nodes, host.source.size(), nullptr);
+  }
+  int base = 0, frame_index = 0;
+  for (const auto& frame : frames) {
+    const auto one_host = make_graph({frame});
+    const auto one = upload(one_host);
+    const auto one_order = one.source_order.to(torch::kInt64);
+    const int n = static_cast<int>(frame.atype.size());
+    auto e = torch::empty({n}, kOutputOptions), f = torch::empty({n, 3}, kOutputOptions);
+    auto v = torch::empty({9}, kOutputOptions), av = torch::empty({n, 9}, kOutputOptions);
+    dp.compute_canonical_graph_gpu(e.data_ptr<double>(), f.data_ptr<double>(), v.data_ptr<double>(),
+        av.data_ptr<double>(), one.atype.data_ptr<std::int64_t>(), one.source.data_ptr(),
+        DP_CANONICAL_INDEX32, one.edge_vec.data_ptr<float>(), one.destination_row_ptr.data_ptr<std::int64_t>(),
+        one.source_row_ptr.data_ptr<std::int64_t>(), one_order.data_ptr<std::int64_t>(),
+        nullptr, nullptr, nullptr, nullptr, n, n, one_host.source.size(), nullptr);
+    EXPECT_TRUE(torch::allclose(energy.slice(0, base, base+n).cpu(), e.cpu(), 1e-5, 1e-5));
+    EXPECT_TRUE(torch::allclose(force.slice(0, base, base+n).cpu(), f.cpu(), 1e-5, 1e-5));
+    EXPECT_TRUE(torch::allclose(virial[frame_index].cpu(), v.cpu(), 1e-5, 1e-5));
+    EXPECT_TRUE(torch::allclose(atom_virial.slice(0, base, base+n).cpu(), av.cpu(), 1e-5, 1e-5));
+    base += n;
+    ++frame_index;
   }
 #endif
 }

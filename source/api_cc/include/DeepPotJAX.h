@@ -12,8 +12,13 @@ namespace deepmd {
 /**
  * @brief TensorFlow implementation for Deep Potential.
  **/
-class DeepPotJAX : public DeepPotBackend {
+class DeepPotJAX : public DeepPotBackend, public DeepPotCapabilities {
  public:
+  bool supports_canonical_graph_gpu_batch() const override { return false; }
+  bool supports_atomic_virial() const override { return true; }
+  std::vector<int> get_pair_exclude_table() const override {
+    return pair_exclude_table_;
+  }
   /**
    * @brief DP constructor without initialization.
    **/

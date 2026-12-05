@@ -20,6 +20,9 @@
 #include "expected_ref.h"
 #include "neighbor_list.h"
 #include "test_utils.h"
+#if defined(BUILD_PYTORCH) && BUILD_PT_EXPT
+#include <torch/csrc/inductor/aoti_package/model_package_loader.h>
+#endif
 
 namespace {
 constexpr const char* kGraphModel = "../../tests/infer/deeppot_dpa1_graph.pt2";
@@ -110,7 +113,16 @@ TYPED_TEST(TestInferDpa1GraphPtExpt, cpu_build_nlist) {
   std::vector<VALUETYPE>& expected_tot_v = this->expected_tot_v;
   deepmd::DeepPot& dp = this->dp;
   deepmd::DeepPot& dp_ref = this->dp_ref;
-  EXPECT_TRUE(dp.supports_device_edge_inference());
+#if defined(BUILD_PYTORCH) && BUILD_PT_EXPT
+  // The generator exports to its configured target, which may be CPU or CUDA.
+  // Query package metadata rather than the capability under test.
+  const auto metadata =
+      torch::inductor::AOTIModelPackageLoader::load_metadata_from_package(
+          kGraphModel, "model");
+  const auto device = metadata.find("AOTI_DEVICE_KEY");
+  EXPECT_EQ(dp.supports_device_edge_inference(),
+            device != metadata.end() && device->second == "cuda");
+#endif
   EXPECT_FALSE(dp_ref.supports_device_edge_inference());
   EXPECT_FALSE(dp.uses_fp32_edge_vectors());
   EXPECT_FALSE(dp.uses_canonical_graph_inference());
