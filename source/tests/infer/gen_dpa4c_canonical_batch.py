@@ -10,7 +10,7 @@ import zipfile
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", ".."))
 
-from gen_common import (  # noqa: E402
+from gen_common import (
     ensure_inductor_compiler,
     load_custom_ops,
 )
@@ -68,21 +68,19 @@ def main() -> None:
         "software": "deepmd-kit",
         "version": "3.0.0",
     }
-    path = os.path.join(
-        os.path.dirname(__file__), "deeppot_dpa4c_canonical_batch.pt2"
-    )
+    path = os.path.join(os.path.dirname(__file__), "deeppot_dpa4c_canonical_batch.pt2")
     deserialize_to_file(
         path,
         data,
         do_atomic_virial=True,
-        lower_kind="dpa4c_canonical",
+        lower_kind="dpa_canonical",
     )
     with zipfile.ZipFile(path) as archive:
-        metadata = json.loads(
-            archive.read("model/extra/metadata.json").decode("utf-8")
-        )
-    assert metadata["lower_input_kind"] == "dpa4c_canonical"
-    assert metadata["canonical_index_dtype"] == "uint32"
+        metadata = json.loads(archive.read("model/extra/metadata.json").decode("utf-8"))
+    assert metadata["lower_input_kind"] == "dpa_canonical"
+    assert metadata["canonical_evaluator"] == "dpa4c"
+    assert metadata["canonical_index_dtype"] == "auto"
+    assert metadata["canonical_index_storage"] == "byte_words"
     print(f"Generated {path}")  # noqa: T201
 
 

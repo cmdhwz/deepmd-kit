@@ -44,10 +44,11 @@ CanonicalGraph make_graph(const std::vector<Frame>& frames) {
     const std::int64_t n = frame.atype.size();
     graph.n_node.push_back(n);
     graph.n_local.push_back(frame.n_local);
-    graph.atype.insert(graph.atype.end(), frame.atype.begin(), frame.atype.end());
+    graph.atype.insert(graph.atype.end(), frame.atype.begin(),
+                       frame.atype.end());
     for (std::int64_t dst = 0; dst < n; ++dst) {
       for (std::int64_t src = 0; src < n; ++src) {
-        if (src == dst) {
+        if (src == dst || dst >= frame.n_local) {
           continue;
         }
         graph.source.push_back(static_cast<std::uint32_t>(node_offset + src));
@@ -75,10 +76,9 @@ CanonicalGraph make_graph(const std::vector<Frame>& frames) {
 template <typename T>
 torch::Tensor to_cuda(const std::vector<T>& values,
                       const at::ScalarType dtype) {
-  auto host = torch::from_blob(
-                  const_cast<T*>(values.data()),
-                  {static_cast<std::int64_t>(values.size())},
-                  torch::TensorOptions().dtype(dtype))
+  auto host = torch::from_blob(const_cast<T*>(values.data()),
+                               {static_cast<std::int64_t>(values.size())},
+                               torch::TensorOptions().dtype(dtype))
                   .clone();
   return host.to(torch::Device(torch::kCUDA, 0));
 }
@@ -133,16 +133,14 @@ TEST(TestDeepPotDpa4cCanonicalBatchPtExpt, MatchesFramesAndGhostContract) {
   dp.init(kModelPath);
   ASSERT_TRUE(dp.uses_canonical_graph_inference());
 
-  const std::vector<std::vector<Frame>> scenarios = {
+  const std::vector<std::vector<Frame> > scenarios = {
       {{{0, 1, 0}, {0.f, 0.f, 0.f, 1.1f, 0.2f, 0.1f, 0.2f, 1.2f, 0.3f}, 3},
        {{1, 0, 1, 0},
-        {0.1f, 0.1f, 0.f, 1.2f, 0.2f, 0.1f, 0.2f, 1.3f, 0.2f,
-         1.1f, 1.2f, 0.4f},
+        {0.1f, 0.1f, 0.f, 1.2f, 0.2f, 0.1f, 0.2f, 1.3f, 0.2f, 1.1f, 1.2f, 0.4f},
         4}},
       {{{0, 1, 0}, {0.f, 0.f, 0.f, 1.1f, 0.2f, 0.1f, 0.2f, 1.2f, 0.3f}, 2},
        {{1, 0, 1, 0},
-        {0.1f, 0.1f, 0.f, 1.2f, 0.2f, 0.1f, 0.2f, 1.3f, 0.2f,
-         1.1f, 1.2f, 0.4f},
+        {0.1f, 0.1f, 0.f, 1.2f, 0.2f, 0.1f, 0.2f, 1.3f, 0.2f, 1.1f, 1.2f, 0.4f},
         3}}};
   constexpr double sentinel = 123456.75;
   for (std::size_t scenario_id = 0; scenario_id < scenarios.size();
@@ -160,7 +158,8 @@ TEST(TestDeepPotDpa4cCanonicalBatchPtExpt, MatchesFramesAndGhostContract) {
     dp.compute_canonical_graph_gpu_batch(
         batch_energy.data_ptr<double>(), batch_force.data_ptr<double>(),
         batch_virial.data_ptr<double>(), batch.atype.data_ptr<std::int64_t>(),
-        batch.source.data_ptr<std::uint32_t>(), batch.edge_vec.data_ptr<float>(),
+        batch.source.data_ptr<std::uint32_t>(),
+        batch.edge_vec.data_ptr<float>(),
         batch.destination_row_ptr.data_ptr<std::int64_t>(),
         batch.source_row_ptr.data_ptr<std::int64_t>(),
         batch.source_order.data_ptr<std::uint32_t>(),
@@ -179,21 +178,43 @@ TEST(TestDeepPotDpa4cCanonicalBatchPtExpt, MatchesFramesAndGhostContract) {
       const auto one_energy = torch::empty({frame.n_local}, kOutputOptions);
       const auto one_force = torch::empty({n * 3}, kOutputOptions);
       const auto one_virial = torch::empty({n * 9}, kOutputOptions);
+      const auto one_source_order = one.source_order.to(torch::kInt64);
       dp.compute_canonical_graph_gpu(
-          one_energy.data_ptr<double>(), one_force.data_ptr<double>(),
+          one_energy.data_ptr<double>(), one_force.data_ptr<double>(), nullptr,
           one_virial.data_ptr<double>(), one.atype.data_ptr<std::int64_t>(),
+          one.source.data_ptr<std::uint32_t>(), DP_CANONICAL_INDEX32,
+          one.edge_vec.data_ptr<float>(),
+          one.destination_row_ptr.data_ptr<std::int64_t>(),
+          one.source_row_ptr.data_ptr<std::int64_t>(),
+          one_source_order.data_ptr<std::int64_t>(), nullptr, nullptr, nullptr,
+          nullptr, frame.n_local, n,
+          static_cast<std::int64_t>(one_graph.source.size()));
+
+      const auto legacy_energy = torch::empty({frame.n_local}, kOutputOptions);
+      const auto legacy_force = torch::empty({n * 3}, kOutputOptions);
+      const auto legacy_virial = torch::empty({n * 9}, kOutputOptions);
+      dp.compute_canonical_graph_gpu(
+          legacy_energy.data_ptr<double>(), legacy_force.data_ptr<double>(),
+          legacy_virial.data_ptr<double>(), one.atype.data_ptr<std::int64_t>(),
           one.source.data_ptr<std::uint32_t>(), one.edge_vec.data_ptr<float>(),
           one.destination_row_ptr.data_ptr<std::int64_t>(),
           one.source_row_ptr.data_ptr<std::int64_t>(),
           one.source_order.data_ptr<std::uint32_t>(), frame.n_local, n,
           static_cast<std::int64_t>(one_graph.source.size()));
+      EXPECT_TRUE(
+          torch::allclose(legacy_energy.cpu(), one_energy.cpu(), 1e-5, 1e-5));
+      EXPECT_TRUE(
+          torch::allclose(legacy_force.cpu(), one_force.cpu(), 1e-5, 1e-5));
+      EXPECT_TRUE(
+          torch::allclose(legacy_virial.cpu(), one_virial.cpu(), 1e-5, 1e-5));
 
       EXPECT_TRUE(torch::allclose(
           batch_energy_cpu.slice(0, node_offset, node_offset + frame.n_local),
           one_energy.cpu(), 1e-5, 1e-5));
-      EXPECT_TRUE(torch::equal(
-          batch_energy_cpu.slice(0, node_offset + frame.n_local, node_offset + n),
-          torch::zeros({n - frame.n_local}, torch::kFloat64)));
+      EXPECT_TRUE(
+          torch::equal(batch_energy_cpu.slice(0, node_offset + frame.n_local,
+                                              node_offset + n),
+                       torch::zeros({n - frame.n_local}, torch::kFloat64)));
       EXPECT_TRUE(torch::allclose(
           batch_force_cpu.slice(0, node_offset * 3, (node_offset + n) * 3),
           one_force.cpu(), 1e-5, 1e-5));
